@@ -1,3 +1,62 @@
+const WORKSPACE_SCOPES = [
+  'https://www.googleapis.com/auth/calendar.events',
+  'https://www.googleapis.com/auth/gmail.send',
+  'https://www.googleapis.com/auth/contacts.readonly',
+].join(' ');
+
+let inMemoryWorkspaceAccessToken: string | null = null;
+let tokenExpiresAt = 0;
+
+export function getInMemoryWorkspaceToken(): string | null {
+  if (!inMemoryWorkspaceAccessToken) return null;
+  if (tokenExpiresAt && Date.now() > tokenExpiresAt) {
+    inMemoryWorkspaceAccessToken = null;
+    tokenExpiresAt = 0;
+    return null;
+  }
+  return inMemoryWorkspaceAccessToken;
+}
+
+export function clearInMemoryWorkspaceToken(): void {
+  inMemoryWorkspaceAccessToken = null;
+  tokenExpiresAt = 0;
+}
+
+export async function requestGoogleWorkspaceToken(clientId: string): Promise<string> {
+  const existing = getInMemoryWorkspaceToken();
+  if (existing) return existing;
+
+  if (!clientId) {
+    throw new Error('Google OAuth Client ID is not configured.');
+  }
+
+  const googleGlobal = (window as unknown as { google?: any }).google;
+  if (!googleGlobal?.accounts?.oauth2?.initTokenClient) {
+    throw new Error('Google Identity Services script is still loading. Please retry in a moment.');
+  }
+
+  return new Promise<string>((resolve, reject) => {
+    const tokenClient = googleGlobal.accounts.oauth2.initTokenClient({
+      client_id: clientId,
+      scope: WORKSPACE_SCOPES,
+      callback: (resp: { access_token?: string; expires_in?: number; error?: string }) => {
+        if (resp?.error || !resp?.access_token) {
+          reject(new Error(resp?.error || 'Google Workspace authorization was cancelled.'));
+          return;
+        }
+        inMemoryWorkspaceAccessToken = resp.access_token;
+        const expiresSec = Number(resp.expires_in || 3500);
+        tokenExpiresAt = Date.now() + Math.max(60, expiresSec - 60) * 1000;
+        resolve(resp.access_token);
+      },
+      error_callback: (err: { message?: string; type?: string }) => {
+        reject(new Error(err?.message || err?.type || 'Google Workspace popup closed or blocked.'));
+      },
+    });
+    tokenClient.requestAccessToken({ prompt: 'consent' });
+  });
+}
+
 export interface WorkspaceCalendarEvent {
   id: string;
   summary: string;

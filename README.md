@@ -334,7 +334,7 @@ The proposed technology stack includes:
 - Explainable AI insights
 
 ### Notifications
-- Firebase Cloud Messaging
+- Supabase Realtime & In-App Alerts
 - Browser Notifications
 - Email/SMS integrations where configured
 

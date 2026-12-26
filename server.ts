@@ -7,6 +7,9 @@ import { createServer as createViteServer } from 'vite';
 import { WebSocketServer, WebSocket } from 'ws';
 import { GoogleGenAI, LiveServerMessage, Modality, ThinkingLevel, Type } from '@google/genai';
 import { assessRouteIntelligence, DEFAULT_WEIGHTS } from './src/lib/scoring.ts';
+import { dbRouter } from './src/routes/dbRoutes.ts';
+import { isSupabaseServerReady } from './src/lib/supabase-admin.ts';
+import firebaseConfig from './firebase-applet-config.json' with { type: 'json' };
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -58,17 +61,24 @@ async function startServer() {
   app.get('/api/v1/health', (_req, res) => {
     const hasGemini = Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'YOUR_GEMINI_API_KEY');
     const hasMaps = Boolean(process.env.VITE_GOOGLE_MAPS_API_KEY || process.env.GOOGLE_MAPS_API_KEY);
+    const hasSupabase = Boolean(
+      (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL) &&
+      (process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY)
+    );
     res.json({
       status: 'ok',
       timestamp: new Date().toISOString(),
       capabilities: {
         geminiConfigured: hasGemini,
         mapsConfigured: hasMaps,
+        firebaseAuthConfigured: Boolean(firebaseConfig.projectId),
+        supabaseConfigured: hasSupabase,
+        supabaseServerReady: isSupabaseServerReady(),
       },
     });
   });
 
-  // Public Google Maps browser key endpoint (never exposes Gemini key)
+  // Public Google Maps browser key endpoint (never exposes Gemini or service role keys)
   app.get('/api/v1/config/maps', (_req, res) => {
     const mapsKey = process.env.VITE_GOOGLE_MAPS_API_KEY || process.env.GOOGLE_MAPS_API_KEY || '';
     res.json({
@@ -76,6 +86,25 @@ async function startServer() {
       configured: Boolean(mapsKey),
     });
   });
+
+  // Public browser-safe integration configuration (Maps key & OAuth Client ID only; Supabase runs server-side)
+  app.get('/api/v1/config/integrations', (_req, res) => {
+    const mapsApiKey = process.env.VITE_GOOGLE_MAPS_API_KEY || process.env.GOOGLE_MAPS_API_KEY || '';
+    const googleOAuthClientId =
+      process.env.VITE_GOOGLE_OAUTH_CLIENT_ID ||
+      process.env.GOOGLE_OAUTH_CLIENT_ID ||
+      firebaseConfig.oAuthClientId ||
+      '';
+    res.json({
+      mapsApiKey,
+      googleOAuthClientId,
+      firebaseAuthConfigured: Boolean(firebaseConfig.projectId),
+      supabaseServerReady: isSupabaseServerReady(),
+    });
+  });
+
+  // Firebase-authenticated Supabase PostgreSQL persistence endpoints
+  app.use('/api/v1/db', dbRouter);
 
   // Route Intelligence Scoring API
   app.post('/api/v1/routes/assess', (req, res) => {

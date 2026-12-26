@@ -1,5 +1,4 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { onAuthStateChanged, type User } from 'firebase/auth';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   Activity,
@@ -14,6 +13,7 @@ import {
   Home,
   LayoutDashboard,
   Lock,
+  LogIn,
   LogOut,
   Menu,
   Moon,
@@ -24,8 +24,8 @@ import {
   Users,
   X,
 } from 'lucide-react';
+import { AuthModal } from './components/AuthModal';
 import { ConfirmationModal } from './components/ConfirmationModal';
-import { GoogleSignInButton } from './components/GoogleSignInButton';
 import { IntelligenceGraphView } from './components/IntelligenceGraphView';
 import { MapsIntelligenceView } from './components/MapsIntelligenceView';
 import { NightPulse3DScene } from './components/NightPulse3DScene';
@@ -55,18 +55,30 @@ import {
   DEMO_VEHICLES,
 } from './data/demoData';
 import {
-  auth,
-  ensureUserProfileDoc,
-  getInMemoryWorkspaceToken,
-  loadPrivateSettings,
-  loadPublicCommunityData,
-  loadUserScopedData,
-  logoutUser,
-  persistRecord,
-  removeRecord,
-  savePrivateSettings,
-  signInWithGoogleWorkspace,
+  type AppUser,
+  clearFirebaseWorkspaceToken,
+  getFirebaseWorkspaceToken,
+  logoutFirebase,
+  signInWithFirebaseGoogle,
+  subscribeFirebaseAuth,
 } from './lib/firebase';
+import {
+  deleteSavedPlace,
+  deleteTrustedContact,
+  ensureUserProfile,
+  loadPrivateSettings,
+  loadWorkspaceData,
+  persistCommunityReport,
+  persistEmergencyEvent,
+  persistInfrastructureIssue,
+  persistJourney,
+  persistSavedPlace,
+  persistTrustedContact,
+  persistVehicleRecord,
+  purgeUserHistoryInSupabase,
+  savePrivateSettings,
+  updateCommunityReportStatus,
+} from './lib/supabase';
 import {
   enqueueOfflineAction,
   isCacheStale,
@@ -76,9 +88,12 @@ import {
   saveResilienceCache,
 } from './lib/offlineQueue';
 import {
+  clearInMemoryWorkspaceToken,
   createJourneyCheckinCalendarEvent,
   fetchGoogleContacts,
+  getInMemoryWorkspaceToken,
   listUpcomingCalendarEvents,
+  requestGoogleWorkspaceToken,
   sendSafetyEmailViaGmail,
   type WorkspaceCalendarEvent,
 } from './lib/workspace';
@@ -164,14 +179,19 @@ export default function App() {
   const [quotaExceeded, setQuotaExceeded] = useState(false);
   const [quotaBannerDismissed, setQuotaBannerDismissed] = useState(false);
 
-  // Auth & Workspace state
-  const [user, setUser] = useState<User | null>(null);
+  // Auth, Firebase & Supabase server state
+  const [user, setUser] = useState<AppUser | null>(null);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
   const [signingIn, setSigningIn] = useState(false);
+  const [supabaseServerReady, setSupabaseServerReady] = useState(false);
+  const [googleOAuthClientId, setGoogleOAuthClientId] = useState<string>(
+    (import.meta.env.VITE_GOOGLE_OAUTH_CLIENT_ID as string | undefined) || ''
+  );
   const [workspaceConnected, setWorkspaceConnected] = useState(false);
   const [role, setRole] = useState<UserRole>('traveller');
   const [onboardingOpen, setOnboardingOpen] = useState(false);
 
-  // Core data state (populated cleanly from Demo dataset or Firestore when live)
+  // Core data state (populated cleanly from Demo dataset or Supabase PostgreSQL when live)
   const [prefs, setPrefs] = useState<PrivacyPreferences>(DEFAULT_PREFS);
   const [contacts, setContacts] = useState<TrustedContact[]>(DEMO_CONTACTS);
   const [journeys, setJourneys] = useState<JourneySession[]>(DEMO_JOURNEYS);
@@ -231,22 +251,25 @@ export default function App() {
     return () => window.removeEventListener('gmp-quota-exceeded', handler);
   }, []);
 
-  // Load Maps API key from backend if not injected at build time
+  // Hydrate browser-safe runtime config (Maps, OAuth Client ID, Supabase server status)
   useEffect(() => {
-    if (mapsApiKey) return;
-    fetch('/api/v1/config/maps')
+    fetch('/api/v1/config/integrations')
       .then((r) => r.json())
       .then((d) => {
-        if (d.apiKey) setMapsApiKey(d.apiKey);
+        if (d.mapsApiKey && !mapsApiKey) setMapsApiKey(d.mapsApiKey);
+        if (d.googleOAuthClientId && !googleOAuthClientId) {
+          setGoogleOAuthClientId(d.googleOAuthClientId);
+        }
+        setSupabaseServerReady(Boolean(d.supabaseServerReady));
       })
       .catch(() => {});
-  }, [mapsApiKey]);
+  }, [mapsApiKey, googleOAuthClientId]);
 
-  // Firebase auth observer & data hydration
+  // Firebase Auth observer & Supabase PostgreSQL hydration via protected backend API
   useEffect(() => {
-    const unsub = onAuthStateChanged(auth, async (currentUser) => {
+    const unsub = subscribeFirebaseAuth(async (currentUser) => {
       setUser(currentUser);
-      setWorkspaceConnected(Boolean(getInMemoryWorkspaceToken()));
+      setWorkspaceConnected(Boolean(getFirebaseWorkspaceToken() || getInMemoryWorkspaceToken()));
       if (!currentUser) {
         setDemoMode(true);
         setContacts(DEMO_CONTACTS);
@@ -260,32 +283,37 @@ export default function App() {
         return;
       }
 
-      const assignedRole = await ensureUserProfileDoc(currentUser);
+      const { role: assignedRole, error: profileErr } = await ensureUserProfile();
       setRole(assignedRole);
+      if (profileErr) {
+        // Keep app usable in Demo Mode until Supabase service role key + SQL schema are set up.
+        setDemoMode(true);
+        notify('warning', profileErr);
+        return;
+      }
       setDemoMode(false);
 
-      const [priv, scoped, pub] = await Promise.all([
-        loadPrivateSettings(currentUser.uid),
-        loadUserScopedData(currentUser.uid),
-        loadPublicCommunityData(),
+      const [priv, dbData] = await Promise.all([
+        loadPrivateSettings(),
+        loadWorkspaceData(),
       ]);
 
       if (priv) setPrefs(priv);
       else setOnboardingOpen(true);
 
-      if (scoped.contacts.length > 0) setContacts(scoped.contacts);
-      if (scoped.journeys.length > 0) {
-        setJourneys(scoped.journeys);
-        setActiveJourney(scoped.journeys[0]);
+      if (dbData.contacts.length > 0) setContacts(dbData.contacts);
+      if (dbData.journeys.length > 0) {
+        setJourneys(dbData.journeys);
+        setActiveJourney(dbData.journeys[0]);
       }
-      if (scoped.vehicles.length > 0) setVehicles(scoped.vehicles);
-      if (scoped.places.length > 0) setPlaces(scoped.places);
-      if (scoped.emergencyEvents.length > 0) setEmergencyEvents(scoped.emergencyEvents);
-      if (pub.reports.length > 0) setReports(pub.reports);
-      if (pub.issues.length > 0) setIssues(pub.issues);
+      if (dbData.vehicles.length > 0) setVehicles(dbData.vehicles);
+      if (dbData.places.length > 0) setPlaces(dbData.places);
+      if (dbData.emergencyEvents.length > 0) setEmergencyEvents(dbData.emergencyEvents);
+      if (dbData.reports.length > 0) setReports(dbData.reports);
+      if (dbData.issues.length > 0) setIssues(dbData.issues);
     });
     return () => unsub();
-  }, []);
+  }, [notify]);
 
   // Keep offline resilience cache fresh when route/contacts update
   useEffect(() => {
@@ -298,22 +326,27 @@ export default function App() {
     setCacheTimestamp(now);
   }, [activeRoute, contacts]);
 
-  const ownerId = user?.uid || 'demo-user';
+  const ownerId = user?.id || 'demo-user';
 
-  const handleGoogleSignIn = async () => {
+  const handleOpenAuthModal = () => {
+    setAuthModalOpen(true);
+  };
+
+  const handleFirebaseGoogleSignIn = async (includeWorkspaceScopes = false) => {
     setSigningIn(true);
     try {
-      const { user: signedUser, accessToken } = await signInWithGoogleWorkspace(true);
-      setWorkspaceConnected(Boolean(accessToken));
+      const { user: signedUser, accessToken } = await signInWithFirebaseGoogle(includeWorkspaceScopes);
+      setWorkspaceConnected(Boolean(accessToken || getInMemoryWorkspaceToken()));
+      setAuthModalOpen(false);
       notify(
         'success',
-        `Signed in as ${signedUser.displayName || signedUser.email}. Workspace permissions cached in memory.`
+        `Signed in as ${signedUser.displayName} via Firebase Authentication.`
       );
       if (activeTab === 'landing') setActiveTab('dashboard');
     } catch (err) {
       notify(
         'warning',
-        err instanceof Error ? err.message : 'Google Sign-In cancelled or blocked.'
+        err instanceof Error ? err.message : 'Firebase Google Sign-In was cancelled or blocked.'
       );
     } finally {
       setSigningIn(false);
@@ -321,21 +354,30 @@ export default function App() {
   };
 
   const handleSignOut = async () => {
-    await logoutUser();
+    await logoutFirebase();
+    clearFirebaseWorkspaceToken();
+    clearInMemoryWorkspaceToken();
     setWorkspaceConnected(false);
     setDemoMode(true);
-    notify('info', 'Signed out. In-memory Google Workspace token cleared.');
+    notify('info', 'Signed out. In-memory tokens cleared.');
   };
 
   const runWithTokenOrPrompt = async (): Promise<string | null> => {
-    let token = getInMemoryWorkspaceToken();
+    let token = getFirebaseWorkspaceToken() || getInMemoryWorkspaceToken();
     if (!token) {
       try {
-        const res = await signInWithGoogleWorkspace(true);
-        token = res.accessToken;
+        if (user) {
+          token = await requestGoogleWorkspaceToken(googleOAuthClientId);
+        } else {
+          const res = await signInWithFirebaseGoogle(true);
+          token = res.accessToken;
+        }
         setWorkspaceConnected(Boolean(token));
-      } catch {
-        notify('warning', 'Google Workspace sign-in is required for this action.');
+      } catch (err) {
+        notify(
+          'warning',
+          err instanceof Error ? err.message : 'Google Workspace authorization is required for this action.'
+        );
         return null;
       }
     }
@@ -452,7 +494,7 @@ export default function App() {
     };
     setJourneys((prev) => [newJourney, ...prev]);
     setActiveJourney(newJourney);
-    if (user && !demoMode) persistRecord('journeys', newJourney);
+    if (user && !demoMode) persistJourney(newJourney);
     setActiveTab('guardian');
     notify('success', 'Journey Guardian session started.');
   };
@@ -538,7 +580,7 @@ export default function App() {
           type="button"
           onClick={() => {
             if (!user && demoMode) {
-              notify('info', 'Viewing live mode structure; sign in with Google to persist to Firestore.');
+              notify('info', 'Viewing live mode structure; sign in to persist to Supabase PostgreSQL.');
             }
             setDemoMode((d) => !d);
           }}
@@ -579,7 +621,13 @@ export default function App() {
                 <LogOut className="h-3.5 w-3.5" /> Sign Out ({user.displayName || user.email})
               </button>
             ) : (
-              <GoogleSignInButton onClick={handleGoogleSignIn} loading={signingIn} label="Sign in with Google" />
+              <button
+                type="button"
+                onClick={handleOpenAuthModal}
+                className="w-full flex items-center justify-center gap-2 rounded-xl bg-teal-500 px-3 py-2 text-xs font-bold text-slate-950"
+              >
+                <LogIn className="h-3.5 w-3.5" /> Sign In
+              </button>
             )}
           </div>
         )}
@@ -664,7 +712,14 @@ export default function App() {
             </div>
           ) : (
             <div className="hidden sm:block">
-              <GoogleSignInButton onClick={handleGoogleSignIn} loading={signingIn} label="Sign in" />
+              <button
+                type="button"
+                onClick={handleOpenAuthModal}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 dark:border-white/15 bg-slate-50 dark:bg-[#17152F] px-3.5 py-2 text-xs font-semibold text-slate-800 dark:text-white hover:border-teal-400 transition"
+              >
+                <LogIn className="h-3.5 w-3.5 text-teal-500" />
+                Sign In
+              </button>
             </div>
           )}
 
@@ -762,7 +817,7 @@ export default function App() {
           <LandingPage
             onPlanJourney={() => setActiveTab('routes')}
             onExplorePlatform={() => setActiveTab('dashboard')}
-            onSignIn={handleGoogleSignIn}
+            onSignIn={handleOpenAuthModal}
             signingIn={signingIn}
             onNavigateTab={(t) => setActiveTab(t as ActiveTab)}
           />
@@ -818,7 +873,7 @@ export default function App() {
             onUpdateJourney={(updated) => {
               setActiveJourney(updated);
               setJourneys((prev) => prev.map((j) => (j.id === updated.id ? updated : j)));
-              if (user && !demoMode) persistRecord('journeys', updated);
+              if (user && !demoMode) persistJourney(updated);
             }}
             onSendArrivalEmail={(journey) => {
               const recipients = contacts.filter((c) => c.shareJourney && c.email).map((c) => c.email);
@@ -840,7 +895,7 @@ export default function App() {
             contacts={contacts}
             onSaveRecord={(rec) => {
               setVehicles((prev) => [rec, ...prev]);
-              if (user && !demoMode) persistRecord('vehicle_verifications', rec);
+              if (user && !demoMode) persistVehicleRecord(rec);
             }}
             onShareViaGmail={(summary) => {
               const recipients = contacts.filter((c) => c.shareJourney && c.email).map((c) => c.email);
@@ -880,7 +935,7 @@ export default function App() {
                     updatedAt: new Date().toISOString(),
                   };
                   setEmergencyEvents((prev) => [ev, ...prev]);
-                  if (user && !demoMode) persistRecord('emergency_events', ev);
+                  if (user && !demoMode) persistEmergencyEvent(ev);
                 },
               });
             }}
@@ -889,7 +944,7 @@ export default function App() {
                 const exists = prev.some((e) => e.id === ev.id);
                 return exists ? prev.map((e) => (e.id === ev.id ? ev : e)) : [ev, ...prev];
               });
-              if (user && !demoMode) persistRecord('emergency_events', ev);
+              if (user && !demoMode) persistEmergencyEvent(ev);
             }}
             onCancelEvent={(ev) => {
               setConfirmState({
@@ -907,7 +962,7 @@ export default function App() {
                     updatedAt: new Date().toISOString(),
                   };
                   setEmergencyEvents((prev) => prev.map((e) => (e.id === ev.id ? cancelled : e)));
-                  if (user && !demoMode) persistRecord('emergency_events', cancelled);
+                  if (user && !demoMode) persistEmergencyEvent(cancelled);
                   notify('info', 'SOS alert marked cancelled.');
                 },
               });
@@ -926,11 +981,11 @@ export default function App() {
                 const exists = prev.some((x) => x.id === c.id);
                 return exists ? prev.map((x) => (x.id === c.id ? c : x)) : [c, ...prev];
               });
-              if (user && !demoMode) persistRecord('trusted_contacts', c);
+              if (user && !demoMode) persistTrustedContact(c);
             }}
             onDeleteContact={(id) => {
               setContacts((prev) => prev.filter((c) => c.id !== id));
-              if (user && !demoMode) removeRecord('trusted_contacts', id);
+              if (user && !demoMode) deleteTrustedContact(id);
               notify('info', 'Contact removed.');
             }}
             onImportGoogleContacts={async () => {
@@ -950,12 +1005,13 @@ export default function App() {
             issues={issues}
             onSubmitReport={(rep) => {
               setReports((prev) => [rep, ...prev]);
-              if (user && !demoMode) persistRecord('community_reports', rep);
+              if (user && !demoMode) persistCommunityReport(rep);
             }}
             onUpdateReportStatus={(id, status) => {
               setReports((prev) =>
                 prev.map((r) => (r.id === id ? { ...r, status, updatedAt: new Date().toISOString() } : r))
               );
+              if (user && !demoMode) updateCommunityReportStatus(id, status);
               notify('info', `Report updated to ${status.replace(/_/g, ' ')}.`);
             }}
             onCreateIssueFromReport={(rep) => {
@@ -978,12 +1034,12 @@ export default function App() {
                 updatedAt: now,
               };
               setIssues((prev) => [newIssue, ...prev]);
-              if (user && !demoMode) persistRecord('infrastructure_issues', newIssue);
+              if (user && !demoMode) persistInfrastructureIssue(newIssue);
               notify('success', 'Created civic infrastructure ticket.');
             }}
             onUpdateIssue={(iss) => {
               setIssues((prev) => prev.map((i) => (i.id === iss.id ? iss : i)));
-              if (user && !demoMode) persistRecord('infrastructure_issues', iss);
+              if (user && !demoMode) persistInfrastructureIssue(iss);
               notify('success', `Civic ticket status updated to ${iss.status.replace(/_/g, ' ')}.`);
             }}
             onNotify={notify}
@@ -1052,18 +1108,18 @@ export default function App() {
             prefs={prefs}
             onSavePrefs={(next) => {
               setPrefs(next);
-              if (user && !demoMode) savePrivateSettings(user.uid, next);
+              if (user && !demoMode) savePrivateSettings(next);
               notify('success', 'Privacy preferences saved.');
             }}
             places={places}
             onAddPlace={(pl) => {
               setPlaces((prev) => [pl, ...prev]);
-              if (user && !demoMode) persistRecord('saved_places', pl);
+              if (user && !demoMode) persistSavedPlace(pl);
               notify('success', 'Saved place added.');
             }}
             onDeletePlace={(id) => {
               setPlaces((prev) => prev.filter((p) => p.id !== id));
-              if (user && !demoMode) removeRecord('saved_places', id);
+              if (user && !demoMode) deleteSavedPlace(id);
             }}
             ownerId={ownerId}
             auditLogs={auditLogs}
@@ -1088,18 +1144,21 @@ export default function App() {
             onPurgeHistory={() => {
               setConfirmState({
                 open: true,
-                title: 'Clear Local Journey & Vehicle History',
-                description: 'This clears your current local journey, vehicle, and offline queue records from this session.',
-                details: ['Local history & queued offline check-ins will be reset.'],
+                title: 'Clear Journey & Vehicle History',
+                description: 'This clears your current journey, vehicle, and offline queue records from this session and Supabase PostgreSQL if signed in.',
+                details: ['Journey history, vehicle records & queued offline check-ins will be reset.'],
                 confirmLabel: 'Clear History',
                 variant: 'danger',
                 action: async () => {
+                  if (user && !demoMode) {
+                    await purgeUserHistoryInSupabase();
+                  }
                   setJourneys([]);
                   setActiveJourney(null);
                   setVehicles([]);
                   saveOfflineQueue([]);
                   setOfflineQueue([]);
-                  notify('info', 'Local history cleared.');
+                  notify('info', 'History cleared.');
                 },
               });
             }}
@@ -1139,11 +1198,19 @@ export default function App() {
         initialPrefs={prefs}
         onSave={(next) => {
           setPrefs(next);
-          if (user) savePrivateSettings(user.uid, next);
+          if (user) savePrivateSettings(next);
           setOnboardingOpen(false);
           notify('success', 'NightPulse setup saved.');
         }}
         onClose={() => setOnboardingOpen(false)}
+      />
+
+      <AuthModal
+        open={authModalOpen}
+        supabaseServerReady={supabaseServerReady}
+        loading={signingIn}
+        onClose={() => setAuthModalOpen(false)}
+        onFirebaseGoogleSignIn={handleFirebaseGoogleSignIn}
       />
 
       <ConfirmationModal

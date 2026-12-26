@@ -50,8 +50,11 @@ export function PrivacyAdminView({
   const [placeAddr, setPlaceAddr] = useState('');
   const [healthStatus, setHealthStatus] = useState<{
     status: string;
+    firebaseAuthConfigured: boolean;
     geminiConfigured: boolean;
     mapsConfigured: boolean;
+    supabaseConfigured: boolean;
+    supabaseServerReady: boolean;
   } | null>(null);
 
   const checkHealth = async () => {
@@ -60,8 +63,11 @@ export function PrivacyAdminView({
       const data = await res.json();
       setHealthStatus({
         status: data.status,
+        firebaseAuthConfigured: Boolean(data.capabilities?.firebaseAuthConfigured),
         geminiConfigured: Boolean(data.capabilities?.geminiConfigured),
         mapsConfigured: Boolean(data.capabilities?.mapsConfigured),
+        supabaseConfigured: Boolean(data.capabilities?.supabaseConfigured),
+        supabaseServerReady: Boolean(data.capabilities?.supabaseServerReady),
       });
       onNotify('success', 'Backend capability check completed.');
     } catch {
@@ -228,7 +234,7 @@ export function PrivacyAdminView({
             Role-Based View Switcher & Governance
           </h2>
           <p className="text-xs text-slate-600 dark:text-slate-300">
-            Preview UI workflows across stakeholder perspectives. Backend Firestore rules continue enforcing real authenticated user permissions.
+            Preview UI workflows across stakeholder perspectives. Backend API routes verify Firebase ID tokens and enforce role and ownership permissions on Supabase PostgreSQL.
           </p>
           <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-xs">
             {(
@@ -272,6 +278,9 @@ export function PrivacyAdminView({
             {healthStatus && (
               <div className="rounded-xl bg-slate-50 dark:bg-[#0D0B1A] p-3 text-xs font-mono space-y-1 border border-slate-200 dark:border-white/10">
                 <div>Server: {healthStatus.status}</div>
+                <div>Firebase Auth: {healthStatus.firebaseAuthConfigured ? 'Configured' : 'Missing'}</div>
+                <div>Supabase DB URL/Anon: {healthStatus.supabaseConfigured ? 'Configured' : 'Missing'}</div>
+                <div>Supabase Server Key: {healthStatus.supabaseServerReady ? 'Ready' : 'Add SUPABASE_SERVICE_ROLE_KEY'}</div>
                 <div>Gemini API Key: {healthStatus.geminiConfigured ? 'Configured' : 'Not configured'}</div>
                 <div>Maps API Key: {healthStatus.mapsConfigured ? 'Configured' : 'Fallback schematic'}</div>
               </div>
